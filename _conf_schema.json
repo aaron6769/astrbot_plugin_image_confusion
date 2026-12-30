@@ -1,4 +1,25 @@
 {
+  "batch": {
+    "description": "批量处理与发送",
+    "type": "object",
+    "hint": "同一条消息中的多张图片共用同一指令和次数。直接附图优先于引用。",
+    "items": {
+      "max_images": {
+        "description": "单次最多处理张数",
+        "type": "int",
+        "default": 9,
+        "hint": "范围 1–20。超过上限会提示分批发送，不会只处理前几张。性能有限时可调小。"
+      },
+      "send_mode": {
+        "description": "结果发送方式",
+        "type": "string",
+        "options": ["auto", "forward", "normal"],
+        "labels": ["单图直发，多图合并（推荐）", "全部合并转发", "普通图文"],
+        "default": "auto",
+        "hint": "群聊和私聊均适用。不支持合并转发或发送被拒时改发普通图文。大批次可能分条发送。"
+      }
+    }
+  },
   "cleanup": {
     "description": "输出清理",
     "type": "object",

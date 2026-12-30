@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.2.0 - 2026-12-30
+
+- Process multiple attached or quoted images in order with one command and a configurable batch limit (default 9, maximum 20). Direct attachments take precedence.
+- Send batches as QQ merged forwards by default, with numbered results, per-image errors and ordinary-message fallback. Keep single-image replies inline.
+- Read replies to the bot's own QQ image forwards when available. Run transforms off the event loop and split large result messages without resampling the images.
+
 ## 0.1.5 - 2026-11-12
 
 - Refresh the plugin icon and add artwork attribution.
