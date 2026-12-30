@@ -1,31 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Image as CompImage
-from astrbot.api.message_components import Plain, Reply
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .image_confusion_core import transform_image_file
-
-
-def _extract_image_components(event: AstrMessageEvent) -> list[CompImage]:
-    images: list[CompImage] = []
-    for comp in event.get_messages():
-        if isinstance(comp, CompImage):
-            images.append(comp)
-        elif isinstance(comp, Reply) and comp.chain:
-            for reply_comp in comp.chain:
-                if isinstance(reply_comp, CompImage):
-                    images.append(reply_comp)
-    return images
+from .image_messages import ImageResult, select_images, send_results
 
 
 def _parse_image_command(text: str) -> tuple[str, int] | None:
@@ -51,19 +40,21 @@ class ImageCommandFilter(filter.CustomFilter):
     "astrbot_plugin_image_confusion",
     "luo",
     "图片混淆/解混淆插件：基于 Gilbert Curve 的图片混淆与还原",
-    "0.1.5",
+    "0.2.0",
 )
 class ImageConfusionPlugin(Star):
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         super().__init__(context)
         self.config = config or {}
+        self._transform_lock = asyncio.Lock()
+        self._active_outputs: set[Path] = set()
         self.output_dir = Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_image_confusion" / "outputs"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_old_outputs()
 
     @filter.custom_filter(ImageCommandFilter, False)
     async def image_command(self, event: AstrMessageEvent):
-        """处理图片混淆/解混淆。用法：/混淆2 或 /解混淆2，可直接带图或引用图片。"""
+        """用法：/混淆2 或 /解混淆2，附图或回复图片。多图按顺序处理，每张执行相同次数。"""
         parsed = _parse_image_command(event.get_message_str() or "")
         if not parsed:
             return
@@ -75,50 +66,70 @@ class ImageConfusionPlugin(Star):
         event.stop_event()
         self._cleanup_old_outputs()
 
-        images = _extract_image_components(event)
+        batch = self.config.get("batch", {})
+        if not isinstance(batch, dict):
+            batch = {}
+        try:
+            limit = max(1, min(20, int(batch.get("max_images", 9))))
+        except (TypeError, ValueError, OverflowError):
+            limit = 9
+        send_mode = batch.get("send_mode", "auto")
+        if send_mode not in ("auto", "forward", "normal"):
+            send_mode = "auto"
+
+        images = await select_images(event, limit)
         if not images:
-            await event.send(MessageChain().message("请在消息里带一张图片，或引用图片后发送 /混淆 或 /解混淆。"))
+            await event.send(MessageChain().message(
+                "请直接带图或回复图片发送 /混淆 或 /解混淆。"
+                "若无法读取合并消息，请展开后重新附上原图。"
+            ))
+            return
+        if len(images) > limit:
+            await event.send(MessageChain().message(
+                f"每批最多处理 {limit} 张图片。本次超过上限，未处理，请分批发送。"
+            ))
             return
 
-        image = images[0]
-        action = "混淆" if mode == "scramble" else "解混淆"
-        started = time.time()
-        tmp_input: Optional[str] = None
-
+        results: list[ImageResult] = []
         try:
-            tmp_input = await image.convert_to_file_path()
-            filename = f"confusion_{mode}_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:8]}.png"
-            output_path = self.output_dir / filename
-            width, height, offset, shift = transform_image_file(
-                tmp_input,
-                str(output_path),
-                mode=mode,
-                count=count,
-            )
-            elapsed = time.time() - started
-            logger.info(
-                "[图片混淆/解混淆插件] %s完成 size=%sx%s count=%s offset=%s shift=%s elapsed=%.2fs output=%s",
-                action,
-                width,
-                height,
-                count,
-                offset,
-                shift,
-                elapsed,
-                output_path,
-            )
+            for index, image in enumerate(images, 1):
+                item = await self._process_one(image, mode, count)
+                if len(images) > 1:
+                    item.text = f"[{index}/{len(images)}] {item.text}"
+                if item.path:
+                    self._active_outputs.add(item.path)
+                results.append(item)
+            await send_results(event, results, send_mode)
+        finally:
+            for item in results:
+                if item.path:
+                    self._active_outputs.discard(item.path)
 
-            await event.send(
-                MessageChain(
-                    chain=[
-                        Plain(f"{action}完成，次数={count}，尺寸={width}x{height}\n"),
-                        CompImage.fromFileSystem(str(output_path)),
-                    ],
-                ),
-            )
+    async def _process_one(self, image: CompImage | None, mode: str, count: int) -> ImageResult:
+        action = "混淆" if mode == "scramble" else "解混淆"
+        if image is None:
+            return ImageResult(f"{action}失败：无法读取转发图片，请重新附上原图。")
+        try:
+            source = await asyncio.wait_for(image.convert_to_file_path(), timeout=30)
         except Exception as exc:
-            logger.error("[图片混淆/解混淆插件] %s失败: %s", action, exc, exc_info=True)
-            await event.send(MessageChain().message(f"{action}失败：{exc}"))
+            logger.warning("图片混淆：取图失败 (%s)", type(exc).__name__)
+            return ImageResult(f"{action}失败：取图失败或超时，请重新发送原图。")
+
+        output = self.output_dir / f"confusion_{mode}_{uuid.uuid4().hex}.png"
+        try:
+            # A single large image already needs several full-size buffers.
+            # Yield between images so other conversations can make progress.
+            async with self._transform_lock:
+                width, height, _, _ = await asyncio.to_thread(
+                    transform_image_file, source, str(output), mode=mode, count=count
+                )
+        except Exception as exc:
+            logger.warning("图片混淆：处理失败 (%s)", type(exc).__name__)
+            reason = "图片损坏或格式不支持，请更换原图。"
+            if isinstance(exc, ValueError) and str(exc).startswith(("图片文件过大", "图片像素")):
+                reason = str(exc)
+            return ImageResult(f"{action}失败：{reason}")
+        return ImageResult(f"{action}完成，次数={count}，尺寸={width}x{height}", output)
 
     def _retention_hours(self) -> float:
         cleanup_config = self.config.get("cleanup", {}) if isinstance(self.config, dict) else {}
@@ -140,7 +151,7 @@ class ImageConfusionPlugin(Star):
         try:
             for path in self.output_dir.glob("*.png"):
                 try:
-                    if path.is_file() and path.stat().st_mtime < cutoff:
+                    if path not in self._active_outputs and path.is_file() and path.stat().st_mtime < cutoff:
                         path.unlink()
                         removed += 1
                 except FileNotFoundError:
